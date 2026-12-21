@@ -4,10 +4,16 @@
 //! The chosen artboard's top-left corner is the top-left corner of the mat's cutting area; 1 pt of
 //! art is 1 pt on the mat. Each top-level object is a piece the machine moves as one (or each path
 //! is, as the user picks), and every path is cut, drawn, or left for the machine to do either.
+//!
+//! A document with registration marks (added by the marks filter, `marks/`) is written as a
+//! print-and-cut file instead: the page is the artboard the marks are on, the marks are not cut,
+//! and the file says where they are.
 
 pub mod document;
 pub mod fcm;
 pub mod geom;
+pub mod marks;
+mod print_and_cut;
 mod thumbnail;
 
 use base64::Engine as _;
@@ -20,10 +26,10 @@ use crate::geom::{Affine, Piece, bounds};
 const MANIFEST: &str = r#"{
   "id": "scanncut-fcm",
   "name": "ScanNCut FCM",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "kind": "exporter",
   "author": "Scott Moschella",
-  "description": "Brother ScanNCut cut files (.fcm) of the document's paths.",
+  "description": "Brother ScanNCut cut files (.fcm) of the document's paths; print-and-cut files when it has registration marks.",
   "extensions": ["fcm"],
   "params": {
     "mat": {"type": "choice", "options": ["12 x 12 in", "12 x 24 in"], "default": "12 x 12 in", "label": "Mat",
@@ -33,7 +39,7 @@ const MANIFEST: &str = r#"{
     "pieces": {"type": "choice", "options": ["Groups stay together", "Every path separately"], "default": "Groups stay together", "label": "Pieces",
                "help": "What the machine moves and selects as one piece: each top-level object (a group with everything in it), or each path and compound path."},
     "artboard": {"type": "int", "min": 1, "max": 1000, "default": 1, "label": "Artboard",
-                 "help": "The artboard whose top-left corner is the top-left corner of the mat's cutting area. Art anywhere in the document is exported."}
+                 "help": "The artboard whose top-left corner is the top-left corner of the mat's cutting area. Art anywhere in the document is exported. With registration marks, the artboard they are on is the printed page."}
   }
 }"#;
 
@@ -111,9 +117,31 @@ fn write_fcm(input: &[u8], params: &[u8]) -> Result<(Vec<u8>, Vec<String>), Stri
         _ => Grouping::Together,
     };
 
-    let to_mat = mat_transform(doc, &params["artboard"])?;
-    let art = document::collect(doc, grouping);
+    let mut art = document::collect(doc, grouping);
+    let page = match art.marks.is_empty() {
+        true => None,
+        false => Some(print_and_cut::page(doc, &art.marks, &mut warnings)?),
+    };
+    if page.is_some() {
+        // On a page that is printed and then cut, images are the print.
+        art.skipped.images = 0;
+    }
     warnings.extend(art.skipped.warnings());
+    let to_mat = match &page {
+        Some(page) => {
+            let chosen = params["artboard"].as_f64().unwrap_or(1.0);
+            if chosen != page.artboard as f64 {
+                warnings.push(format!("Used artboard {}, the page with the registration marks.", page.artboard));
+            }
+            if mat == Mat::Inches12x24 {
+                warnings.push(
+                    "Brother's own print-and-cut file is for the 12 x 12 in mat, which an A4 or Letter page fits on; this one is for the 12 x 24 in mat.".into(),
+                );
+            }
+            page.to_mat
+        }
+        None => mat_transform(doc, &params["artboard"])?,
+    };
     let pieces: Vec<Piece> = art.pieces.iter().map(|piece| piece.iter().map(|sp| sp.map(&to_mat)).collect()).collect();
     if pieces.iter().all(|p| p.iter().all(|sp| sp.segs.is_empty())) {
         let mut why = "Nothing to cut: the document has no visible paths.".to_string();
@@ -123,23 +151,40 @@ fn write_fcm(input: &[u8], params: &[u8]) -> Result<(Vec<u8>, Vec<String>), Stri
         return Err(why);
     }
 
-    let (cut_w, cut_h) = mat.cut_area();
+    let (cut_w, cut_h) = page.as_ref().map_or(mat.cut_area(), |p| p.print.cut_area);
     let off_mat = pieces
         .iter()
         .filter_map(bounds)
         .filter(|[x0, y0, x1, y1]| *x0 < 0.0 || *y0 < 0.0 || *x1 > f64::from(cut_w) || *y1 > f64::from(cut_h))
         .count();
-    if off_mat > 0 {
+    let reach = |n: usize| if n == 1 { "piece reaches" } else { "pieces reach" };
+    if off_mat > 0 && page.is_some() {
+        warnings.push(format!(
+            "{off_mat} {} past the page's cutting area, which stops {} mm inside the edges of the page.",
+            reach(off_mat),
+            marks::INSET_MM
+        ));
+    } else if off_mat > 0 {
         warnings.push(format!(
             "{off_mat} {} past the {} mat's cutting area ({:.1} × {:.1} mm from the artboard's top-left corner).",
-            if off_mat == 1 { "piece reaches" } else { "pieces reach" },
+            reach(off_mat),
             mat.label(),
             f64::from(cut_w) / 100.0,
             f64::from(cut_h) / 100.0,
         ));
     }
+    if let Some(page) = &page {
+        let crowded = page.crowding(&pieces);
+        if crowded > 0 {
+            warnings.push(format!(
+                "{crowded} {} into the corner around a registration mark: keep the corners clear, so the machine finds the marks.",
+                reach(crowded)
+            ));
+        }
+    }
 
-    Ok((fcm::encode(&pieces, &Options { mat, tools })?, warnings))
+    let print = page.map(|p| p.print);
+    Ok((fcm::encode(&pieces, &Options { mat, tools, print })?, warnings))
 }
 
 /// Document points → mat units, with the chosen artboard's top-left corner at the origin.

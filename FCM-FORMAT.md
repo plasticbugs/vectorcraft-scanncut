@@ -174,7 +174,10 @@ included). They agree on everything below.
   the top of the page. Each sits on a white 16 × 18 mm box 4 mm in from the corner.
 
 `fcmwrite.py --print-and-cut A4 DIR` writes a test page (PDF) and two FCMs for it: `-1` with the
-sample's header, `-2` with this writer's (`#FCM`, `1PLG`).
+sample's header, `-2` with this writer's (`#FCM`, `1PLG`). A ScanNCut DX cut the test page.
+
+The VectorCraft plug-in writes a print-and-cut file, with the sample's header, when the document has
+the marks its registration marks filter draws; it reads the marks' positions from the document.
 
 ## Open questions (check on a machine)
 

@@ -1,0 +1,30 @@
+[package]
+name = "scanncut-marks"
+description = "VectorCraft filter plug-in: Brother ScanNCut print-and-cut registration marks"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Standalone: builds for wasm32-unknown-unknown (the plug-in) and the host (its tests).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1"
+
+[dev-dependencies]
+# The SVG path parser VectorCraft 0.25.1's path.create reads the marks with.
+kurbo = "=0.13.1"
+# The exporter, to check that what the filter draws makes a print-and-cut file.
+vectorcraft-fcm = { path = ".." }
+base64 = "0.22"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

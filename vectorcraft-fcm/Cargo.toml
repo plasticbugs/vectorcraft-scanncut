@@ -1,14 +1,14 @@
 [package]
 name = "vectorcraft-fcm"
 description = "VectorCraft exporter plug-in: Brother ScanNCut FCM cut files"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
 
 # Standalone: builds for wasm32-unknown-unknown (the plug-in) and the host (its tests).
 [workspace]
-exclude = ["host-check"]
+exclude = ["host-check", "marks"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

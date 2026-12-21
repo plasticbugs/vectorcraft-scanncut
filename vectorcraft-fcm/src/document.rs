@@ -5,12 +5,16 @@
 //! Hidden objects, guides, template and non-printing layers are left out, and so is what a cutter
 //! can't cut or this plug-in can't see the shape of (type, images, live blends and the like), each
 //! counted for a warning.
+//!
+//! Registration marks (objects the marks filter tagged, [`crate::marks`]) are not cut: they are
+//! collected for a print-and-cut file, and the white boxes behind them are left out.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 use crate::geom::{Affine, Piece, Pt, Seg, SubPath};
+use crate::marks;
 
 /// How deep symbols may nest in one another (deeper art is left out).
 const MAX_NEST: u32 = 32;
@@ -26,6 +30,8 @@ pub enum Grouping {
 
 pub struct Art {
     pub pieces: Vec<Piece>,
+    /// Each registration mark's outlines, in document points.
+    pub marks: Vec<Vec<SubPath>>,
     pub skipped: Skipped,
 }
 
@@ -89,17 +95,18 @@ impl Skipped {
 /// The pieces of `doc` (the `document` object of the native file), in paint order.
 pub fn collect(doc: &Value, grouping: Grouping) -> Art {
     let symbols = list(&doc["symbols"]).iter().filter_map(|s| Some((s["name"].as_str()?, &s["art"]))).collect();
-    let mut walker = Walker { symbols, grouping, pieces: Vec::new(), skipped: Skipped::default() };
+    let mut walker = Walker { symbols, grouping, pieces: Vec::new(), marks: Vec::new(), skipped: Skipped::default() };
     for layer in list(&doc["layers"]) {
         walker.layer(layer);
     }
-    Art { pieces: walker.pieces, skipped: walker.skipped }
+    Art { pieces: walker.pieces, marks: walker.marks, skipped: walker.skipped }
 }
 
 struct Walker<'a> {
     symbols: HashMap<&'a str, &'a Value>,
     grouping: Grouping,
     pieces: Vec<Piece>,
+    marks: Vec<Vec<SubPath>>,
     skipped: Skipped,
 }
 
@@ -142,6 +149,17 @@ impl<'a> Walker<'a> {
     fn shapes(&mut self, node: &'a Value, xf: &Affine, depth: u32, out: &mut Vec<Piece>) {
         if !visible(node) || depth > MAX_NEST {
             return;
+        }
+        match tag(node) {
+            Some(marks::TAG_MARK) => {
+                match outlines(node, xf) {
+                    Some(sp) => self.marks.push(sp),
+                    None => self.skipped.unreadable += 1,
+                }
+                return;
+            }
+            Some(marks::TAG_BACKGROUND) => return,
+            _ => {}
         }
         if reshaped(node) {
             self.skipped.reshaped += 1;
@@ -194,6 +212,26 @@ impl<'a> Walker<'a> {
             "placeddocument" => self.skipped.placed += 1,
             _ => self.skipped.unknown += 1,
         }
+    }
+}
+
+/// The value of the object's `scanncut` data tag: `attrs.data`, a list of `[key, value]` pairs.
+fn tag(node: &Value) -> Option<&str> {
+    match &node["attrs"]["data"] {
+        Value::Array(pairs) => pairs.iter().find(|p| p[0].as_str() == Some(marks::TAG_KEY)).and_then(|p| p[1].as_str()),
+        Value::Object(map) => map.get(marks::TAG_KEY).and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+/// A path's or compound path's subpaths mapped by `xf`; `None` for another object or a point
+/// that can't be read.
+fn outlines(node: &Value, xf: &Affine) -> Option<Vec<SubPath>> {
+    let kind = &node["kind"];
+    match kind["type"].as_str()? {
+        "path" => subpaths(&kind["path"], xf),
+        "compound" => list(&kind["children"]).iter().map(|m| subpaths(&m["kind"]["path"], xf)).collect::<Option<Vec<_>>>().map(|v| v.concat()),
+        _ => None,
     }
 }
 

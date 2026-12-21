@@ -1,8 +1,9 @@
 //! Brother ScanNCut FCM cut files (format `0100`): the encoder.
 //!
 //! The layout and every constant written here are described in `FCM-FORMAT.md`. Coordinates are
-//! 0.01 mm, y down, from the top-left corner of the mat's cutting area. The header values are those
-//! of a file the machine is known to cut.
+//! 0.01 mm, y down, from the top-left corner of the mat's cutting area (a print-and-cut file's: 3 mm
+//! inside the printed page's corner). The header values are those of files the machine is known to
+//! cut.
 
 use crate::geom::{Piece, Pt, Seg, SubPath, bounds};
 use crate::thumbnail;
@@ -19,6 +20,11 @@ const CONTENT_ID: u32 = 400_000_002;
 const GENERATOR: &[u8; 4] = b"1PLG";
 const GENERATOR_VERSION: u32 = 0;
 const FILE_TYPE_CUT: u32 = 0x10;
+const FILE_TYPE_PRINT_AND_CUT: u32 = 0x38;
+/// A print-and-cut file's variant and generator, as in Brother's own print-and-cut file (written by
+/// CanvasWorkspace), whose header the machine cut a test sheet with.
+const PRINT_AND_CUT_VARIANT: &[u8; 4] = b"#VCM";
+const PRINT_AND_CUT_GENERATOR: (&[u8; 4], u32) = (b"1APP", 206);
 const SEAM_ALLOWANCE: u32 = 2000;
 /// Seam allowance setting prohibited: what every plain cut piece carries.
 const RESTRICTIONS: u32 = 0x0004;
@@ -69,6 +75,16 @@ pub struct Options {
     pub mat: Mat,
     /// [`TOOL_CUT`], [`TOOL_DRAW`] or both (the machine then cuts or draws, as chosen on it).
     pub tools: u32,
+    /// A print-and-cut file's cut area and registration marks; `None` for a plain cut file.
+    pub print: Option<PrintAndCut>,
+}
+
+/// What a print-and-cut file adds: the cut area (the printed page less 3 mm on every side) and the
+/// centres of its four registration marks, clockwise from the top left, in mat units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrintAndCut {
+    pub cut_area: (u32, u32),
+    pub marks: [[i32; 2]; 4],
 }
 
 /// The FCM file of `pieces`, in mat units. Subpaths without segments and pieces without
@@ -85,16 +101,27 @@ pub fn encode(pieces: &[Piece], opts: &Options) -> Result<Vec<u8>, String> {
     }
     let count = u16::try_from(encoded.len()).map_err(|_| format!("Too many pieces for one FCM file: {} (at most 65,535).", encoded.len()))?;
 
+    let (variant, generator, file_type, (cut_w, cut_h)) = match &opts.print {
+        Some(p) => (PRINT_AND_CUT_VARIANT, PRINT_AND_CUT_GENERATOR, FILE_TYPE_PRINT_AND_CUT, p.cut_area),
+        None => (b"#FCM", (GENERATOR, GENERATOR_VERSION), FILE_TYPE_CUT, opts.mat.cut_area()),
+    };
     let mut out = Vec::new();
-    out.extend_from_slice(b"#FCM0100");
+    out.extend_from_slice(variant);
+    out.extend_from_slice(b"0100");
     put_u32(&mut out, CONTENT_ID);
-    let header = variable_header(&thumbnail::render(pieces, opts.mat))?;
+    let header = variable_header(&thumbnail::render(pieces, opts.mat), generator, opts.print.is_some())?;
     put_u32(&mut out, len32(&header)?);
     out.extend_from_slice(&header);
 
-    let (cut_w, cut_h) = opts.mat.cut_area();
-    for v in [FILE_TYPE_CUT, opts.mat.id(), cut_w, cut_h, SEAM_ALLOWANCE] {
+    for v in [file_type, opts.mat.id(), cut_w, cut_h, SEAM_ALLOWANCE] {
         put_u32(&mut out, v);
+    }
+    if let Some(p) = &opts.print {
+        put_u32(&mut out, 1); // alignment needed
+        put_u32(&mut out, len32(&p.marks)?);
+        for m in p.marks {
+            put_point(&mut out, m);
+        }
     }
 
     put_u32(&mut out, u32::from(count));
@@ -114,8 +141,9 @@ pub fn encode(pieces: &[Piece], opts: &Options) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Names, thumbnail and generator: the part of the header that starts with its own length.
-fn variable_header(bmp: &[u8]) -> Result<Vec<u8>, String> {
+/// Names, thumbnail and generator, and the print-and-cut flag of a print-and-cut file: the part of
+/// the header that starts with its own length.
+fn variable_header(bmp: &[u8], generator: (&[u8; 4], u32), print_to_cut: bool) -> Result<Vec<u8>, String> {
     let mut v = vec![0u8; 8]; // short name: empty, NUL padded
     for _ in 0..3 {
         // long name, author, copyright: one space each, as UTF-16 with a count of code units
@@ -125,8 +153,11 @@ fn variable_header(bmp: &[u8]) -> Result<Vec<u8>, String> {
     v.extend_from_slice(&THUMB_BLOCKS);
     put_u32(&mut v, len32(bmp)?);
     v.extend_from_slice(bmp);
-    v.extend_from_slice(GENERATOR);
-    put_u32(&mut v, GENERATOR_VERSION);
+    v.extend_from_slice(generator.0);
+    put_u32(&mut v, generator.1);
+    if print_to_cut {
+        put_u32(&mut v, 1);
+    }
     Ok(v)
 }
 

@@ -18,6 +18,7 @@ mod header {
         assert_eq!(f.thumb_blocks, (3, 3));
         assert_eq!(f.generator, (*b"1PLG", 0));
         assert_eq!((f.file_type, f.mat_id, f.cut_w, f.cut_h, f.seam), (0x10, 0, 29_667, 29_880, 2000));
+        assert_eq!((f.print_to_cut, f.alignment.is_none()), (None, true));
         assert_eq!(f.ids, vec![0]);
     }
 
@@ -211,6 +212,130 @@ mod left_out {
     }
 }
 
+mod print_and_cut {
+    use super::*;
+
+    #[test]
+    fn marks_on_an_a4_page_make_a_print_and_cut_file_like_brothers() {
+        let (f, warnings) = export_with_warnings(&page_doc(A4, vec![rect(mm(30.0), mm(35.0), mm(25.0), mm(25.0))]), json!({}));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(&f.raw[..8], b"#VCM0100");
+        assert_eq!(f.generator, (*b"1APP", 206));
+        assert_eq!(f.print_to_cut, Some(1));
+        assert_eq!((f.file_type, f.mat_id, f.cut_w, f.cut_h, f.seam), (0x38, 0, 20_400, 29_100, 2000));
+        assert_eq!(f.alignment, Some((1, vec![[900, 1100], [19_500, 1100], [19_500, 28_200], [900, 28_200]])));
+        // The marks and their white boxes are not cut; the square is, 3 mm nearer the corner.
+        let p = only_piece(&f);
+        assert_close(p.transform[4] as f64, 3950.0);
+        assert_close(p.transform[5] as f64, 4450.0);
+    }
+
+    #[test]
+    fn the_machine_tested_sheet_comes_out_the_same() {
+        // samples/pnc-test-a4-1.fcm (tools/fcmwrite.py --print-and-cut A4): its shapes, drawn in
+        // VectorCraft with the marks filter's marks, cut only.
+        let sheet = Fcm::read(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../samples/pnc-test-a4-1.fcm")).unwrap());
+        let (w, h) = (210.0, 297.0);
+        let square = |x: f64, y: f64| rect(mm(x), mm(y), mm(25.0), mm(25.0));
+        let art = vec![square(30.0, 35.0), square(w - 55.0, 35.0), square(w - 55.0, h - 60.0), square(30.0, h - 60.0), circle(mm(w / 2.0), mm(h / 2.0), mm(25.0))];
+        let (f, warnings) = export_with_warnings(&page_doc(A4, art), json!({"lines": "Cut only", "pieces": "Every path separately"}));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(f.raw[..8], sheet.raw[..8]);
+        assert_eq!((f.content_id, &f.names, f.thumb_blocks, f.generator, f.print_to_cut), (sheet.content_id, &sheet.names, sheet.thumb_blocks, sheet.generator, sheet.print_to_cut));
+        assert_eq!((f.file_type, f.mat_id, f.cut_w, f.cut_h, f.seam), (sheet.file_type, sheet.mat_id, sheet.cut_w, sheet.cut_h, sheet.seam));
+        assert_eq!(f.alignment, sheet.alignment);
+        assert_eq!((f.ids.len(), f.thumbnail.len()), (sheet.ids.len(), sheet.thumbnail.len()));
+        for (i, (a, b)) in f.pieces.iter().zip(&sheet.pieces).enumerate() {
+            assert!(a.width.abs_diff(b.width) <= 1 && a.height.abs_diff(b.height) <= 1, "piece {i} size");
+            let (pa, pb) = (placed(a), placed(b));
+            assert_eq!(pa.len(), pb.len(), "piece {i} paths");
+            for (qa, qb) in pa.iter().zip(&pb) {
+                assert_eq!(qa.0, qb.0, "piece {i} tool");
+                assert_eq!(qa.1.len(), qb.1.len(), "piece {i} points");
+                for (x, y) in qa.1.iter().zip(&qb.1) {
+                    assert!((x[0] - y[0]).abs() <= 1.5 && (x[1] - y[1]).abs() <= 1.5, "piece {i}: {x:?} vs {y:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_letter_page_follows_the_same_rule() {
+        let f = export_ok(&page_doc(LETTER, vec![rect(mm(30.0), mm(35.0), mm(25.0), mm(25.0))]), json!({}));
+        assert_eq!((f.cut_w, f.cut_h), (20_990, 27_340));
+        assert_eq!(f.alignment, Some((1, vec![[900, 1100], [20_090, 1100], [20_090, 26_440], [900, 26_440]])));
+    }
+
+    #[test]
+    fn the_page_is_the_artboard_the_marks_are_on() {
+        let mut d = page_doc([1000.0, 0.0, 1000.0 + A4[2], A4[3]], vec![rect(1000.0 + mm(30.0), mm(35.0), mm(25.0), mm(25.0))]);
+        let second = d["document"]["artboards"][0].clone();
+        d["document"]["artboards"] = json!([artboard(0.0, 0.0), second]);
+        let (f, warnings) = export_with_warnings(&d, json!({}));
+        assert_eq!(warnings, ["Used artboard 2, the page with the registration marks."]);
+        assert_eq!(f.alignment.as_ref().unwrap().1[0], [900, 1100]);
+        assert_close(only_piece(&f).transform[4] as f64, 3950.0);
+    }
+
+    #[test]
+    fn images_are_printed_so_not_reported_but_type_still_is() {
+        let art = vec![rect(mm(30.0), mm(35.0), 72.0, 72.0), json!({"id": 30, "kind": {"type": "text"}}), json!({"id": 31, "kind": {"type": "image"}})];
+        let (_, warnings) = export_with_warnings(&page_doc(A4, art), json!({}));
+        assert_eq!(warnings, ["Left out 1 type object: outline type first (Type › Create Outlines)."]);
+    }
+
+    #[test]
+    fn hidden_marks_make_a_plain_cut_file() {
+        let mut d = page_doc(A4, vec![rect(0.0, 0.0, 72.0, 72.0)]);
+        d["document"]["layers"][1]["visible"] = json!(false);
+        let f = export_ok(&d, json!({}));
+        assert_eq!((f.file_type, f.print_to_cut), (0x10, None));
+        assert_eq!(f.pieces.len(), 1);
+    }
+
+    #[test]
+    fn three_marks_are_refused() {
+        let mut d = page_doc(A4, vec![rect(mm(30.0), mm(35.0), 72.0, 72.0)]);
+        d["document"]["layers"][1]["kind"]["children"].as_array_mut().unwrap().pop();
+        let out = vectorcraft_fcm::export(d.to_string().as_bytes(), b"{}");
+        assert_eq!(
+            out["error"],
+            "Print and cut needs four registration marks, one in each corner of the page; the document has 3. Add them again with Object › Plug-ins › ScanNCut Registration Marks."
+        );
+    }
+
+    #[test]
+    fn a_moved_mark_is_written_where_it_is_and_reported() {
+        let mut d = page_doc(A4, vec![rect(mm(30.0), mm(35.0), 72.0, 72.0)]);
+        let (cx, cy) = vectorcraft_fcm::marks::centres(A4)[1];
+        d["document"]["layers"][1]["kind"]["children"][3] = mark_node(cx + mm(2.0), cy);
+        let (f, warnings) = export_with_warnings(&d, json!({}));
+        assert_eq!(f.alignment.unwrap().1[1], [19_700, 1100]);
+        assert_eq!(
+            warnings,
+            ["The top right registration mark is 2.0 mm from where Brother puts it, so the machine may not find it. Add them again with Object › Plug-ins › ScanNCut Registration Marks."]
+        );
+    }
+
+    #[test]
+    fn art_in_a_corner_off_the_page_or_on_another_page_size_is_reported() {
+        let mut d = page_doc(A4, vec![rect(mm(10.0), mm(10.0), 20.0, 20.0), rect(mm(100.0), mm(295.0), 20.0, 20.0)]);
+        d["document"]["artboards"][0]["rect"]["x1"] = json!(A4[2] + mm(20.0));
+        let (_, warnings) = export_with_warnings(&d, json!({"mat": "12 x 24 in"}));
+        assert_eq!(
+            warnings,
+            [
+                "The top right registration mark is 20.0 mm from where Brother puts it, so the machine may not find it. Add them again with Object › Plug-ins › ScanNCut Registration Marks.",
+                "The bottom right registration mark is 20.0 mm from where Brother puts it, so the machine may not find it. Add them again with Object › Plug-ins › ScanNCut Registration Marks.",
+                "Brother's print and cut is made for A4 and Letter pages; artboard 1 is 230.0 × 297.0 mm.",
+                "Brother's own print-and-cut file is for the 12 x 12 in mat, which an A4 or Letter page fits on; this one is for the 12 x 24 in mat.",
+                "1 piece reaches past the page's cutting area, which stops 3 mm inside the edges of the page.",
+                "1 piece reaches into the corner around a registration mark: keep the corners clear, so the machine finds the marks.",
+            ]
+        );
+    }
+}
+
 // ---- documents ----
 
 fn doc(children: Vec<Value>) -> Value {
@@ -258,6 +383,59 @@ fn group(children: Vec<Value>, clip: bool) -> Value {
     json!({"id": 3, "kind": {"type": "group", "children": children, "clip": clip}})
 }
 
+/// Points per millimetre, and A4 and Letter pages at the origin, in points.
+fn mm(v: f64) -> f64 {
+    v * 72.0 / 25.4
+}
+const A4: [f64; 4] = [0.0, 0.0, 210.0 * 72.0 / 25.4, 297.0 * 72.0 / 25.4];
+const LETTER: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
+
+/// A document with one artboard `page`, `art` on its first layer, and the marks filter's layer on
+/// top: each corner's white box and mark, tagged as the filter tags them.
+fn page_doc(page: [f64; 4], art: Vec<Value>) -> Value {
+    let mut d = doc(art);
+    d["document"]["artboards"] = json!([{"id": 1, "name": "Page", "rect": {"x0": page[0], "y0": page[1], "x1": page[2], "y1": page[3]}}]);
+    let mut children = Vec::new();
+    for (cx, cy) in vectorcraft_fcm::marks::centres(page) {
+        let mut bg = shape_node(&[vectorcraft_fcm::marks::background(cx, cy)]);
+        bg["attrs"] = json!({"data": [["scanncut", "registration-mark-background"]]});
+        children.push(bg);
+        children.push(mark_node(cx, cy));
+    }
+    let layer = json!({"id": 90, "name": "ScanNCut registration marks", "locked": true,
+        "kind": {"type": "layer", "color": {"Preset": 3}, "template": false, "printable": true, "children": children}});
+    d["document"]["layers"].as_array_mut().unwrap().push(layer);
+    d
+}
+
+/// A registration mark centred on `(cx, cy)`: one path of its six outlines, as `path.create` makes it.
+fn mark_node(cx: f64, cy: f64) -> Value {
+    let mut n = shape_node(&vectorcraft_fcm::marks::mark(cx, cy));
+    n["attrs"] = json!({"data": [["scanncut", "registration-mark"]]});
+    n
+}
+
+/// One native path of closed outlines: an anchor at each segment's start, with the handles the
+/// cubics around it give it.
+fn shape_node(shapes: &[vectorcraft_fcm::marks::Shape]) -> Value {
+    let subpaths: Vec<Value> = shapes
+        .iter()
+        .map(|s| {
+            let (start, segs) = vectorcraft_fcm::marks::outline(s);
+            let n = segs.len();
+            let mut anchors: Vec<Value> = (0..n).map(|i| if i == 0 { start } else { *segs[i - 1].last().unwrap() }).map(|p| json!({"p": [p.0, p.1]})).collect();
+            for (i, seg) in segs.iter().enumerate() {
+                if let [c1, c2, _] = seg[..] {
+                    anchors[i]["out"] = json!([c1.0, c1.1]);
+                    anchors[(i + 1) % n]["in"] = json!([c2.0, c2.1]);
+                }
+            }
+            json!({"anchors": anchors, "closed": true})
+        })
+        .collect();
+    json!({"id": 80, "kind": {"type": "path", "path": {"subpaths": subpaths}}})
+}
+
 // ---- running the export ----
 
 fn export_ok(d: &Value, params: Value) -> Fcm {
@@ -281,6 +459,25 @@ fn assert_close(a: f64, b: f64) {
     assert!((a - b).abs() < 0.01, "{a} != {b}");
 }
 
+/// Each path of `p` as its tool and every point it passes, placed on the mat by the piece's transform.
+fn placed(p: &Piece) -> Vec<(u32, Vec<[f64; 2]>)> {
+    let t = p.transform.map(f64::from);
+    let on_mat = |q: [i32; 2]| [t[0] * q[0] as f64 + t[2] * q[1] as f64 + t[4], t[1] * q[0] as f64 + t[3] * q[1] as f64 + t[5]];
+    p.paths
+        .iter()
+        .map(|path| {
+            let mut pts = vec![on_mat(path.start)];
+            for run in &path.runs {
+                match run {
+                    Run::Lines(v) => pts.extend(v.iter().map(|&q| on_mat(q))),
+                    Run::Cubics(v) => pts.extend(v.iter().flatten().map(|&q| on_mat(q))),
+                }
+            }
+            (path.tool, pts)
+        })
+        .collect()
+}
+
 // ---- an FCM reader, written from FCM-FORMAT.md independently of the encoder ----
 
 struct Fcm {
@@ -290,11 +487,14 @@ struct Fcm {
     thumb_blocks: (u8, u8),
     thumbnail: Vec<u8>,
     generator: ([u8; 4], u32),
+    print_to_cut: Option<u32>,
     file_type: u32,
     mat_id: u32,
     cut_w: u32,
     cut_h: u32,
     seam: u32,
+    /// Print and cut: `needed` and the marks.
+    alignment: Option<(u32, Vec<[i32; 2]>)>,
     ids: Vec<u16>,
     pieces: Vec<Piece>,
 }
@@ -377,8 +577,14 @@ impl Fcm {
         let n = c.u32() as usize;
         let thumbnail = c.take(n).to_vec();
         let generator = (c.take(4).try_into().unwrap(), c.u32());
+        let print_to_cut = (c.at < header_end).then(|| c.u32());
         assert_eq!(c.at, header_end, "header length");
         let (file_type, mat_id, cut_w, cut_h, seam) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+        let alignment = (file_type == 0x38).then(|| {
+            let needed = c.u32();
+            let n = c.u32() as usize;
+            (needed, (0..n).map(|_| c.pt()).collect())
+        });
         let count = c.u32() as usize;
         let offsets: Vec<usize> = (0..count).map(|_| c.u32() as usize).collect();
         let total = c.u32() as usize;
@@ -397,7 +603,7 @@ impl Fcm {
                 piece
             })
             .collect();
-        Fcm { content_id, names, thumb_blocks, thumbnail, generator, file_type, mat_id, cut_w, cut_h, seam, ids, pieces, raw }
+        Fcm { content_id, names, thumb_blocks, thumbnail, generator, print_to_cut, file_type, mat_id, cut_w, cut_h, seam, alignment, ids, pieces, raw }
     }
 }
 
