@@ -34,7 +34,7 @@ FileHeader  CutData  PieceTable
 
 | Size  | Field             | Value written by Brother's software                               |
 | ----- | ----------------- | ----------------------------------------------------------------- |
-| 4     | variant           | `#FCM` (one sample is `#VCM`; same layout)                    |
+| 4     | variant           | `#FCM` (the one print-and-cut sample is `#VCM`; same layout)  |
 | 4     | version           | `0100`                                                            |
 | u32   | content_id        | `400000001` (web), `400000002` (desktop app, `1PLG`); scans made on the machine use `1009xxxxx` |
 | u32   | var_header_len    | bytes from the next field to the end of the header                |
@@ -155,9 +155,32 @@ pixel, with the mat origin near pixel (2, 3). Lines are drawn 1 pixel wide.
 7. Restrictions `0x4`, label empty, ids `0..n`.
 8. Draw the thumbnail at mat scale.
 
+## Print and cut
+
+A print-and-cut file goes with a printed page that carries four registration marks; the machine
+scans the marks and moves the cut lines onto the print. Only the ScanNCut DX series does this.
+Sources: fcmlib's one print-and-cut sample (`test/23 February New Print to Cut Test.fcm`, A4, from
+the CanvasWorkspace app) and mark PDFs from Brother's Illustrator plug-in, A4 and Letter (not
+included). They agree on everything below.
+
+- **Header:** `print_to_cut = 1`; file type `0x38`. The sample is `#VCM` with generator `1APP` v206.
+- **Cut area:** the page less 3 mm on every side; coordinates start 3 mm inside the page's top-left
+  corner. A4: `20400 × 29100`, mat id `0`.
+- **AlignmentData:** `needed = 1`, then 4 marks clockwise from the top left: the centres of the
+  bullseyes, in cut-area coordinates. A4: `(900, 1100) (19500, 1100) (19500, 28200) (900, 28200)`.
+- **Marks on the page** (both sizes): centres 12 mm from the left, right and bottom edges and 14 mm
+  from the top. Each is a black bullseye of 1 mm bands (a dot of radius 1 mm, rings from 2 to 3 mm
+  and from 4 to 5 mm) with a 10 × 1 mm bar 1 mm above it, the same in every corner; the bar marks
+  the top of the page. Each sits on a white 16 × 18 mm box 4 mm in from the corner.
+
+`fcmwrite.py --print-and-cut A4 DIR` writes a test page (PDF) and two FCMs for it: `-1` with the
+sample's header, `-2` with this writer's (`#FCM`, `1PLG`).
+
 ## Open questions (check on a machine)
 
 - Whether the machine checks `generator` or `content_id` (scans use other values, so maybe not).
 - Whether it uses `cut_width` / `cut_height` (CanvasWorkspace always writes the mat area; the
   plug-in writes the artboard).
 - How it treats a design that runs past the mat area.
+- Whether a print-and-cut file must be `#VCM` (or say `1APP`), and what `needed = 0` does.
+- The Letter print-and-cut cut area and mark coordinates, which here follow the A4 rule untested.

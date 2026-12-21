@@ -4,11 +4,13 @@ Geometry is given in millimetres, y down, origin at the top-left of the artboard
 list of subpaths; a subpath is (start, segments, closed) where a segment is ('L', (x, y)) or
 ('C', (x1, y1), (x2, y2), (x, y)).
 
-    python3 -I tools/fcmwrite.py out.fcm      # writes the built-in test sheet
+    python3 -I tools/fcmwrite.py out.fcm                       # writes the built-in test sheet
+    python3 -I tools/fcmwrite.py --print-and-cut A4 OUTDIR     # print-and-cut test: a PDF and two FCMs
 """
 import math
 import struct
 import sys
+import zlib
 
 UNITS_PER_MM = 100  # FCM coordinates are 0.01 mm
 
@@ -25,32 +27,52 @@ SEAM_ALLOWANCE = 2000
 RESTRICTIONS = 0x0004  # PROHIBITION_OF_SEAM_ALLOWANCE_SETTING, on every normal piece
 CLOSED_DIAMETER = 0x3F000000  # f32 0.5 in the rhinestone-diameter slot of closed paths; open paths write 0
 
+# Print and cut, as CanvasWorkspace's print-and-cut file (fcmlib's one sample, A4) and the mark PDFs
+# of Brother's Illustrator plug-in (A4 and Letter) agree. Not yet checked on a machine.
+FILE_TYPE_PRINT_AND_CUT = 0x38
+PAGES_MM = {'A4': (210, 297), 'Letter': (215.9, 279.4)}
+PNC_INSET_MM = 3  # the cut area starts 3 mm inside the page's corner and is 6 mm smaller than the page
+PNC_MARK_SIDE_MM = 12  # mark centres: 12 mm from the left, right and bottom edges,
+PNC_MARK_TOP_MM = 14  # and 14 mm from the top
+# The test sheet's two FCM headers: 1 as CanvasWorkspace's sample, 2 as this writer and the plug-in
+PNC_HEADERS = {1: (b'#VCM', (b'1APP', 206)), 2: (b'#FCM', GENERATOR)}
+PT_PER_MM = 72 / 25.4
+
 # Thumbnail: 88x88 1-bit BMP, about 3.57 mm per pixel, mat origin at pixel (2, 3)
 THUMB_W = THUMB_H = 88
 THUMB_UNITS_PER_PX = 357
 THUMB_ORIGIN_PX = (2, 3)
 
 
-def write_fcm(pieces, artboard_mm, op=TOOL_CUT | TOOL_DRAW):
-    cut_w = int(artboard_mm[0] * UNITS_PER_MM)
-    cut_h = int(artboard_mm[1] * UNITS_PER_MM)
+def write_fcm(pieces, artboard_mm, op=TOOL_CUT | TOOL_DRAW, marks=None, variant=b'#FCM', generator=GENERATOR):
+    """The FCM file of `pieces`. With `marks`, the registration-mark centres in the pieces'
+    coordinates, it is a print-and-cut file and `artboard_mm` is its cut area."""
+    cut_w = round(artboard_mm[0] * UNITS_PER_MM)
+    cut_h = round(artboard_mm[1] * UNITS_PER_MM)
     encoded = [encode_piece(p, op) for p in pieces]
-    out = bytearray(b'#FCM0100')
+    out = bytearray(variant + b'0100')
     out += u32(CONTENT_ID)
-    out += var_header(thumbnail(pieces))
-    out += u32(FILE_TYPE_CUT) + u32(0) + u32(cut_w) + u32(cut_h) + u32(SEAM_ALLOWANCE)
+    out += var_header(thumbnail(pieces), generator, print_to_cut=marks is not None)
+    out += u32(FILE_TYPE_CUT if marks is None else FILE_TYPE_PRINT_AND_CUT)
+    out += u32(0) + u32(cut_w) + u32(cut_h) + u32(SEAM_ALLOWANCE)
+    if marks is not None:
+        out += u32(1) + u32(len(marks))  # 'needed', then the marks
+        for x, y in marks:
+            out += pt((round(x * UNITS_PER_MM), round(y * UNITS_PER_MM)))
     out += piece_table(encoded)
     return bytes(out)
 
 
-def var_header(bmp):
+def var_header(bmp, generator=GENERATOR, print_to_cut=False):
     v = bytearray(8)  # short name: 8 bytes, NUL padded
     for s in (' ', ' ', ' '):  # long name, author, copyright: u8 count + UTF-16LE
         units = s.encode('utf-16-le')
         v += bytes([len(units) // 2]) + units
     v += bytes([3, 3])  # thumbnail block size
     v += u32(len(bmp)) + bmp
-    v += GENERATOR[0] + u32(GENERATOR[1])
+    v += generator[0] + u32(generator[1])
+    if print_to_cut:
+        v += u32(1)
     return u32(len(v)) + v
 
 
@@ -214,6 +236,121 @@ def test_sheet():
     return [rect, disc, ring, d_shape, zigzag, s_curve]
 
 
+def pnc_marks(page_mm):
+    """Registration-mark centres on the page, clockwise from the top left, as Brother places them."""
+    w, h = page_mm
+    s, t = PNC_MARK_SIDE_MM, PNC_MARK_TOP_MM
+    return [(s, t), (w - s, t), (w - s, h - s), (s, h - s)]
+
+
+def pnc_test_shapes(page_mm):
+    """The print-and-cut test's cut lines on the page: a 25 mm square inside each corner, to show an
+    offset, a rotation or a scale error, and a 50 mm circle in the middle."""
+    w, h = page_mm
+    square = lambda x, y: [((x, y), [('L', (x + 25, y)), ('L', (x + 25, y + 25)), ('L', (x, y + 25))], True)]
+    return [square(30, 35), square(w - 55, 35), square(w - 55, h - 60), square(30, h - 60), [circle(w / 2, h / 2, 25)]]
+
+
+def moved(piece, dx, dy):
+    mv = lambda p: (p[0] + dx, p[1] + dy)
+    return [(mv(start), [(s[0], *map(mv, s[1:])) for s in segs], closed) for start, segs, closed in piece]
+
+
+def write_pnc_test_sheet(page_name, outdir):
+    """pnc-test-<page>.pdf to print, and pnc-test-<page>-1.fcm and -2.fcm to cut it with."""
+    page = PAGES_MM[page_name]
+    shapes, marks = pnc_test_shapes(page), pnc_marks(page)
+    i = PNC_INSET_MM
+    area = (page[0] - 2 * i, page[1] - 2 * i)
+    pieces = [moved(p, -i, -i) for p in shapes]
+    fcm_marks = [(x - i, y - i) for x, y in marks]
+    stem = f'{outdir}/pnc-test-{page_name.lower()}'
+    for n, (variant, generator) in PNC_HEADERS.items():
+        with open(f'{stem}-{n}.fcm', 'wb') as fh:
+            fh.write(write_fcm(pieces, area, TOOL_CUT, fcm_marks, variant, generator))
+    with open(f'{stem}.pdf', 'wb') as fh:
+        fh.write(pnc_pdf(page, page_name, shapes, marks))
+
+
+def pnc_pdf(page_mm, page_name, shapes, marks):
+    """The page to print: the registration marks, and along every cut line a guide that shows how
+    far the cut landed from it: a black line on it, a dark band to 0.5 mm, a light one to 1.5 mm."""
+    w, h = page_mm
+    ops = [f'q {PT_PER_MM:.6f} 0 0 {-PT_PER_MM:.6f} 0 {h * PT_PER_MM:.4f} cm 1 J 1 j']  # mm, y down
+    for width, grey in ((3, 0.85), (1, 0.6), (0.15, 0)):
+        ops.append(f'{grey} G {width} w')
+        ops += [pdf_path(piece) + ' S' for piece in shapes]
+    ops += [pdf_mark(x, y) for x, y in marks]
+    x0, ruler_y = w / 2 - 50, 190
+    ops.append(f'0 G 0.3 w {x0:.3f} {ruler_y} m {x0 + 100:.3f} {ruler_y} l S')
+    for k in range(11):
+        tick = 5 if k in (0, 5, 10) else 3
+        ops.append(f'{x0 + 10 * k:.3f} {ruler_y} m {x0 + 10 * k:.3f} {ruler_y - tick} l S')
+    lines = [
+        (80, 5, f'ScanNCut print-and-cut test ({page_name})'),
+        (90, 3.5, '1. Print this page at Actual size (100%): no scaling, no fit to page.'),
+        (96, 3.5, '2. Check that the bar below measures exactly 100 mm.'),
+        (102, 3.5, '3. Put it on the mat the right way up (bars above the marks at the top).'),
+        (ruler_y + 7, 3.5, '100 mm'),
+        (212, 3.5, 'Every cut should run along a black line. In the dark grey band it is'),
+        (218, 3.5, 'within 0.5 mm of it, in the light grey band within 1.5 mm.'),
+    ]
+    ops.append('0 g')
+    for y, size, text in lines:
+        x = w / 2 - 6 if text == '100 mm' else 30
+        text = text.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+        ops.append(f'BT /F1 {size} Tf 1 0 0 -1 {x:.3f} {y} Tm ({text}) Tj ET')  # upright in y-down space
+    ops.append('Q')
+    return pdf_document(page_mm, '\n'.join(ops))
+
+
+def pdf_mark(cx, cy):
+    """Brother's registration mark centred on (cx, cy): a bullseye of 1 mm bands (a dot of radius 1,
+    rings from 2 to 3 and 4 to 5 mm), a 10 x 1 mm bar 1 mm above it, all on a white 16 x 18 mm box."""
+    ops = [f'1 g {cx - 8:.3f} {cy - 10:.3f} 16 18 re f 0 g', pdf_path([circle(cx, cy, 1)]) + ' f']
+    for r0, r1 in ((2, 3), (4, 5)):
+        ops.append(pdf_path([circle(cx, cy, r1), circle(cx, cy, r0)]) + ' f*')
+    ops.append(f'{cx - 5:.3f} {cy - 7:.3f} 10 1 re f')
+    return '\n'.join(ops)
+
+
+def pdf_path(piece):
+    f = lambda *ps: ' '.join(f'{v:.3f}' for p in ps for v in p)
+    ops = []
+    for start, segs, closed in piece:
+        ops.append(f(start) + ' m')
+        ops += [f(s[1]) + ' l' if s[0] == 'L' else f(*s[1:]) + ' c' for s in segs]
+        if closed:
+            ops.append('h')
+    return ' '.join(ops)
+
+
+def pdf_document(page_mm, content):
+    w, h = (v * PT_PER_MM for v in page_mm)
+    stream = zlib.compress(content.encode('latin-1'))
+    objs = [
+        b'<< /Type /Catalog /Pages 2 0 R >>',
+        b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.3f} {h:.3f}] '
+        f'/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>'.encode(),
+        b'<< /Length %d /Filter /FlateDecode >>\nstream\n' % len(stream) + stream + b'\nendstream',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+    ]
+    out = bytearray(b'%PDF-1.4\n%\xe2\xe3\xcf\xd3\n')
+    offsets = []
+    for n, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b'%d 0 obj\n' % n + body + b'\nendobj\n'
+    xref = len(out)
+    out += b'xref\n0 %d\n0000000000 65535 f \n' % (len(objs) + 1)
+    out += b''.join(b'%010d 00000 n \n' % off for off in offsets)
+    out += b'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' % (len(objs) + 1, xref)
+    return bytes(out)
+
+
 if __name__ == '__main__':
-    with open(sys.argv[1], 'wb') as fh:
-        fh.write(write_fcm(test_sheet(), (150, 150)))
+    if sys.argv[1] == '--print-and-cut':
+        write_pnc_test_sheet(sys.argv[2], sys.argv[3])
+    else:
+        with open(sys.argv[1], 'wb') as fh:
+            fh.write(write_fcm(test_sheet(), (150, 150)))
